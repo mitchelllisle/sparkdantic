@@ -1,7 +1,6 @@
 import inspect
 import sys
 from collections.abc import Iterable
-from copy import deepcopy
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from enum import Enum
@@ -382,6 +381,18 @@ def _from_python_type(
     args = get_args(py_type)
     origin = get_origin(py_type)
 
+    if origin is Annotated:
+        # e.g. `List[Annotated[Decimal, Field(max_digits=5)]]`. The metadata of an inner type is
+        # not part of the field's metadata, so take it from the annotation.
+        return _from_python_type(
+            args[0],
+            [*metadata, *_flatten_metadata(args[1:])],
+            safe_casting,
+            by_alias,
+            mode,
+            exclude_fields,
+        )
+
     if origin is None and py_type in (list, dict):
         raise TypeError(f'Type argument(s) missing from {py_type.__name__}')
 
@@ -416,10 +427,6 @@ def _from_python_type(
             )
         py_type = literal_arg_types.pop()
 
-    if origin is Annotated:
-        # first arg of annotated type is the type, second is metadata that we don't do anything with (yet)
-        py_type = args[0]
-
     if issubclass(py_type, Enum):
         py_type = _get_enum_mixin_type(py_type)
 
@@ -429,12 +436,40 @@ def _from_python_type(
         spark_type = 'long'
 
     if spark_type == 'decimal':
-        meta = None if len(metadata) < 1 else deepcopy(metadata).pop()
-        max_digits = getattr(meta, 'max_digits', 10)
-        decimal_places = getattr(meta, 'decimal_places', 0)
+        max_digits = _get_constraint(metadata, 'max_digits', 10)
+        decimal_places = _get_constraint(metadata, 'decimal_places', 0)
         return f'decimal({max_digits}, {decimal_places})'
 
     return spark_type
+
+
+def _flatten_metadata(metadata: Iterable[Any]) -> list[Any]:
+    """Replaces every `Field(...)` in the metadata with the metadata it holds.
+
+    Args:
+        metadata (Iterable[Any]): The metadata of an `Annotated` type.
+
+    Returns:
+        list[Any]: The flattened metadata.
+    """
+    return list(
+        chain.from_iterable(m.metadata if isinstance(m, FieldInfo) else [m] for m in metadata)
+    )
+
+
+def _get_constraint(metadata: list[Any], name: str, default: int) -> int:
+    """Returns the value of a constraint such as `max_digits`. The last value wins.
+
+    Args:
+        metadata (list): The metadata to search.
+        name (str): The name of the constraint.
+        default (int): The value to use if the constraint is not set.
+
+    Returns:
+        int: The value of the constraint.
+    """
+    values = [getattr(m, name, None) for m in metadata]
+    return next((v for v in reversed(values) if v is not None), default)
 
 
 def _is_base_model(cls: Type) -> bool:
@@ -461,6 +496,8 @@ def _is_optional(t: Type) -> bool:
     Returns:
         bool: a boolean indicating nullability.
     """
+    if get_origin(t) is Annotated:
+        return _is_optional(get_args(t)[0])
     return get_origin(t) in (Union, UnionType) and type(None) in get_args(t)
 
 
