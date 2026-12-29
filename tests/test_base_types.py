@@ -1,11 +1,12 @@
 from datetime import date, datetime, timedelta
 from decimal import Decimal
-from typing import Annotated, Literal, Optional
+from typing import Annotated, Dict, List, Literal, Optional
 from uuid import UUID
 
-from pydantic import Field, HttpUrl, SecretBytes, SecretStr
+from pydantic import Field, HttpUrl, SecretBytes, SecretStr, condecimal
 from pyspark.sql import SparkSession
 from pyspark.sql.types import (
+    ArrayType,
     BinaryType,
     BooleanType,
     DateType,
@@ -13,6 +14,7 @@ from pyspark.sql.types import (
     DecimalType,
     DoubleType,
     IntegerType,
+    MapType,
     StringType,
     StructField,
     StructType,
@@ -118,3 +120,69 @@ def test_decimal_fields():
 
     actual_schema = DecimalModel.model_spark_schema()
     assert actual_schema == expected_schema
+
+
+def test_nested_decimal_fields():
+    Price = Annotated[Decimal, Field(max_digits=12, decimal_places=4)]
+
+    class NestedDecimalModel(SparkModel):
+        optional: Optional[Price]
+        array: List[Price]
+        optional_array: Optional[List[Price]]
+        nested_array: List[List[Price]]
+        optional_element: List[Optional[Price]]
+        annotated_optional_element: List[Annotated[Optional[Price], Field(description='x')]]
+        constrained: List[condecimal(max_digits=12, decimal_places=4)]
+        only_places: List[Annotated[Decimal, Field(decimal_places=2)]]
+        map: Dict[str, Price]
+
+    price = DecimalType(12, 4)
+    expected_schema = StructType(
+        [
+            StructField('optional', price, True),
+            StructField('array', ArrayType(price, False), False),
+            StructField('optional_array', ArrayType(price, False), True),
+            StructField('nested_array', ArrayType(ArrayType(price, False), False), False),
+            StructField('optional_element', ArrayType(price, True), False),
+            StructField('annotated_optional_element', ArrayType(price, True), False),
+            StructField('constrained', ArrayType(price, False), False),
+            StructField('only_places', ArrayType(DecimalType(10, 2), False), False),
+            StructField('map', MapType(StringType(), price, False), False),
+        ]
+    )
+
+    assert NestedDecimalModel.model_spark_schema() == expected_schema
+
+
+def test_decimal_field_with_other_constraints():
+    class DecimalModel(SparkModel):
+        before: Annotated[Decimal, Field(gt=0), Field(max_digits=12, decimal_places=4)]
+        after: Annotated[Decimal, Field(max_digits=12, decimal_places=4), Field(gt=0)]
+
+    expected_schema = StructType(
+        [
+            StructField('before', DecimalType(12, 4), False),
+            StructField('after', DecimalType(12, 4), False),
+        ]
+    )
+
+    assert DecimalModel.model_spark_schema() == expected_schema
+
+
+def test_annotated_complex_elements():
+    class Child(SparkModel):
+        a: int
+
+    class AnnotatedModel(SparkModel):
+        models: List[Annotated[Child, Field(description='x')]]
+        arrays: List[Annotated[List[int], Field(min_length=1)]]
+
+    child = StructType([StructField('a', IntegerType(), False)])
+    expected_schema = StructType(
+        [
+            StructField('models', ArrayType(child, False), False),
+            StructField('arrays', ArrayType(ArrayType(IntegerType(), False), False), False),
+        ]
+    )
+
+    assert AnnotatedModel.model_spark_schema() == expected_schema
